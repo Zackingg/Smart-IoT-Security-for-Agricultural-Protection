@@ -1,0 +1,121 @@
+import cv2
+import time
+import sqlite3
+import pickle
+import RPi.GPIO as GPIO
+from datetime import datetime
+import os
+import requests
+import numpy as np
+
+# ---------- Setup ----------
+IMAGE_FOLDER = "images"
+os.makedirs(IMAGE_FOLDER, exist_ok=True)
+
+BUZZER_PIN = 18
+GPIO.setmode(GPIO.BCM)
+GPIO.setup(BUZZER_PIN, GPIO.OUT)
+
+# ---------- Load Trained Model ----------
+with open("model.pkl", "rb") as f:
+    model = pickle.load(f)
+
+# If your model uses LabelEncoder or similar:
+with open("labels.pkl", "rb") as f:
+    label_encoder = pickle.load(f)
+
+# ---------- SQLite Setup ----------
+conn = sqlite3.connect("farm_security.db")
+cursor = conn.cursor()
+cursor.execute('''
+    CREATE TABLE IF NOT EXISTS detections (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        label TEXT NOT NULL,
+        image_path TEXT NOT NULL,
+        timestamp TEXT NOT NULL
+    )
+''')
+conn.commit()
+
+# ---------- Camera Setup ----------
+camera = cv2.VideoCapture(0)
+if not camera.isOpened():
+    print("❌ Error: Camera not working.")
+    exit()
+
+# ---------- Feature Extraction ----------
+def extract_features(image):
+    resized = cv2.resize(image, (64, 64))
+    gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+    return gray.flatten().reshape(1, -1)
+
+# ---------- Alert ----------
+def alert_buzzer():
+    GPIO.output(BUZZER_PIN, GPIO.HIGH)
+    time.sleep(0.5)
+    GPIO.output(BUZZER_PIN, GPIO.LOW)
+
+# ---------- Main Detection Loop ----------
+def detect_objects():
+    print("🚨 Smart Farm Security System Running...")
+    print("🔍 Detecting objects... Press Ctrl+C to stop.\n")
+
+    while True:
+        try:
+            ret, frame = camera.read()
+            if not ret:
+                print("⚠️ Camera capture failed.")
+                continue
+
+            img_path = f"{IMAGE_FOLDER}/object_{int(time.time())}.jpg"
+            cv2.imwrite(img_path, frame)
+
+            features = extract_features(frame)
+            prediction = model.predict(features)[0]
+
+            # If model outputs numbers, decode to name
+            if isinstance(prediction, (int, np.integer)):
+                label = label_encoder.inverse_transform([prediction])[0]
+            else:
+                label = prediction
+
+            print(f"📸 Detected: {label}")
+
+            # Trigger buzzer
+            alert_buzzer()
+
+            # Save to database
+            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            cursor.execute("INSERT INTO detections (label, image_path, timestamp) VALUES (?, ?, ?)",
+                           (label, img_path, timestamp))
+            conn.commit()
+
+            # Send to mobile app
+            try:
+                with open(img_path, 'rb') as img_file:
+                    response = requests.post(
+                        "https://your-mobile-app-endpoint.com/upload",
+                        files={"image": img_file},
+                        data={"label": label, "timestamp": timestamp}
+                    )
+                    print("📲 Data sent to mobile app ✅")
+            except Exception as e:
+                print("📡 Failed to send data to app:", e)
+
+            time.sleep(3)
+
+        except KeyboardInterrupt:
+            print("\n🛑 System stopped by user.")
+            break
+        except Exception as e:
+            print("⚠️ Error:", e)
+
+    # Cleanup
+    camera.release()
+    cv2.destroyAllWindows()
+    GPIO.cleanup()
+    conn.close()
+
+# ---------- Run ----------
+if __name__ == "__main__":
+    detect_objects()
